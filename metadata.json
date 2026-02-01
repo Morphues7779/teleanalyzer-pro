@@ -1,0 +1,5 @@
+{
+  "name": "TeleAnalyzer Pro",
+  "description": "A React-based Telegram channel analyzer that scrapes view counts within specific timeframes and provides AI-powered insights using Gemini.",
+  "requestFramePermissions": []
+}
