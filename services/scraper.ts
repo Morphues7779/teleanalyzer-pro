@@ -1,7 +1,5 @@
 import { LogEntry } from '../types';
 
-const CORS_PROXY = "https://corsproxy.io/?";
-
 // Helper to convert '12.5K' -> 12500
 const parseViews = (text: string): number => {
   const cleanText = text.replace(/\s/g, '').toUpperCase();
@@ -16,10 +14,52 @@ const parseViews = (text: string): number => {
 
 // Helper to add logs
 const createLog = (message: string, type: LogEntry['type'] = 'info'): LogEntry => ({
-  timestamp: new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second:'2-digit' }),
+  timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }),
   message,
   type
 });
+
+// Proxy strategies
+const PROXY_STRATEGIES = [
+  // Primary: AllOrigins (More reliable for raw HTML currently)
+  // Added timestamp to prevent caching
+  (url: string) => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}&d=${Date.now()}`,
+  // Fallback 1: CodeTabs
+  (url: string) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`,
+  // Fallback 2: corsproxy.io (Moved to last as it often returns 403 recently)
+  (url: string) => `https://corsproxy.io/?${encodeURIComponent(url)}`
+];
+
+const fetchWithFallback = async (targetUrl: string, onLog: (log: LogEntry) => void): Promise<string> => {
+  let lastError: any = null;
+
+  for (const strategy of PROXY_STRATEGIES) {
+    try {
+      const proxyUrl = strategy(targetUrl);
+      
+      const response = await fetch(proxyUrl);
+      
+      if (!response.ok) {
+        throw new Error(`HTTP Error ${response.status}`);
+      }
+      
+      const text = await response.text();
+      
+      // Basic validation to ensure we got HTML
+      if (!text || text.length < 50) {
+        throw new Error("Empty response");
+      }
+      
+      return text;
+    } catch (err) {
+      // console.warn(`Proxy strategy failed:`, err);
+      lastError = err;
+      // Continue to next strategy
+    }
+  }
+  
+  throw lastError || new Error("All proxies failed. Check internet or try again later.");
+};
 
 export const scrapeTelegramChannel = async (
   username: string,
@@ -44,35 +84,38 @@ export const scrapeTelegramChannel = async (
   let searching = true;
   const collectedTexts: string[] = [];
 
-  onLog(createLog(`Starting HIGH PRECISION analysis for @${cleanUsername}`, 'info'));
+  onLog(createLog(`Starting analysis for channel @${cleanUsername}`, 'info'));
   onLog(createLog(`Target Date: ${targetDateStr}`, 'info'));
-  onLog(createLog(`Time window: ${startHour.toString().padStart(2,'0')}:00 - ${endHour.toString().padStart(2,'0')}:00`, 'info'));
+  onLog(createLog(`Time Window: ${startHour.toString().padStart(2,'0')}:00 to ${endHour.toString().padStart(2,'0')}:00`, 'info'));
 
   try {
     while (searching) {
       if (shouldStop()) {
-        onLog(createLog("Process stopped by user.", 'warning'));
+        onLog(createLog("Operation stopped by user.", 'warning'));
         break;
       }
 
-      const encodedUrl = encodeURIComponent(currentUrl);
-      const fetchUrl = `${CORS_PROXY}${encodedUrl}`;
-      
       onLog(createLog(`Fetching page content...`, 'info'));
       
-      const response = await fetch(fetchUrl);
-      if (!response.ok) {
-        throw new Error(`HTTP Error: ${response.status}`);
+      let htmlText: string;
+      try {
+        htmlText = await fetchWithFallback(currentUrl, onLog);
+      } catch (e: any) {
+        throw new Error(`Failed to connect. Proxies busy. (${e.message})`);
       }
-      
-      const htmlText = await response.text();
+
       const parser = new DOMParser();
       const doc = parser.parseFromString(htmlText, 'text/html');
       
       const messageWraps = Array.from(doc.querySelectorAll('.tgme_widget_message_wrap'));
 
       if (messageWraps.length === 0) {
-        onLog(createLog("No content found on this page.", 'warning'));
+        // If it's the first page and no messages, channel might not exist or be private
+        if (currentUrl === baseUrl) {
+           onLog(createLog("No content found. Is the channel ID correct?", 'error'));
+        } else {
+           onLog(createLog("End of accessible content.", 'warning'));
+        }
         break;
       }
 
@@ -84,8 +127,8 @@ export const scrapeTelegramChannel = async (
           break;
         }
 
-        // Artificial delay for precision and to allow UI to update (User requested precision over speed)
-        await new Promise(r => setTimeout(r, 50));
+        // Artificial delay for precision and to allow UI to update
+        await new Promise(r => setTimeout(r, 20));
 
         const msg = messageWraps[i];
         const timeTag = msg.querySelector('time.time');
@@ -95,22 +138,21 @@ export const scrapeTelegramChannel = async (
         const datetimeStr = timeTag.getAttribute('datetime');
         if (!datetimeStr) continue;
 
-        const msgDate = new Date(datetimeStr); // Automatically handles ISO format
-        const msgTimeStr = msgDate.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit' });
-        const msgDateStr = msgDate.toLocaleDateString();
-
+        const msgDate = new Date(datetimeStr); 
+        const msgTimeStr = msgDate.toLocaleTimeString('en-US', { hour12: false, hour: '2-digit', minute: '2-digit' });
+        
         // --- PRECISE FILTERING LOGIC ---
 
         // 1. Check if post is in the future relative to target (Too new)
         if (msgDate > endOfDay) {
-          onLog(createLog(`Post ${msgDateStr} ${msgTimeStr}: Skipped (Too new)`, 'rejected'));
+          // onLog(createLog(`Post at ${msgTimeStr}: Skipped (Too new)`, 'rejected'));
           continue; 
         }
 
         // 2. Check if post is in the past relative to target (Too old)
         if (msgDate < startOfDay) {
           searching = false;
-          onLog(createLog(`Post ${msgDateStr} ${msgTimeStr}: Reached past data. Stopping analysis.`, 'success'));
+          onLog(createLog(`Reached messages older than target date. Stopping.`, 'success'));
           break;
         }
 
@@ -138,9 +180,9 @@ export const scrapeTelegramChannel = async (
           
           if (textContent) collectedTexts.push(textContent.substring(0, 100));
 
-          onLog(createLog(`Post ${msgDateStr} ${msgTimeStr}: Counted (+${views.toLocaleString()} views)`, 'success'));
+          onLog(createLog(`Post at ${msgTimeStr}: Captured (+${views.toLocaleString()} views)`, 'success'));
         } else {
-          onLog(createLog(`Post ${msgDateStr} ${msgTimeStr}: Skipped (Hour ${msgHour} outside ${startHour}-${endHour})`, 'rejected'));
+          onLog(createLog(`Post at ${msgTimeStr}: Out of time window (Skipped)`, 'rejected'));
         }
       }
 
@@ -154,10 +196,8 @@ export const scrapeTelegramChannel = async (
             const id = parts[parts.length - 1];
             currentUrl = `${baseUrl}?before=${id}`;
             
-            // Increased delay to 2.5 seconds to ensure precision and avoid rate limits/blocks
-            // as the user prioritized accuracy over speed.
-            onLog(createLog(`Loading previous posts... (Waiting for precision)`, 'info'));
-            await new Promise(r => setTimeout(r, 2500));
+            // onLog(createLog(`Loading older posts...`, 'info'));
+            await new Promise(r => setTimeout(r, 1000));
           } else {
             searching = false;
           }
@@ -167,7 +207,7 @@ export const scrapeTelegramChannel = async (
       }
     }
   } catch (error: any) {
-    onLog(createLog(`Scraping failed: ${error.message}. Make sure CORS proxy is reachable.`, 'error'));
+    onLog(createLog(`Error: ${error.message}`, 'error'));
     throw error;
   }
 
